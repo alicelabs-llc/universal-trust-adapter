@@ -8,6 +8,27 @@ otro agente **paga por request** y queda listado en x402scan.com al recibir trá
 > **v2 (seguro):** el servidor FastAPI usa el middleware oficial `x402` (v2.25) con
 > **verify + settle reales contra el facilitador**. Probado fail-closed:
 > sin header → `402`; header falso → `402` (nunca `200` sin liquidación).
+>
+> **v3 (fail-closed por contrato, fix 2026-12-02 tras el review de Lev/Selliks):**
+>
+> 1. **Sin cargo en fallo (F1).** Verificación fallida ⇒ `422` con `stage` y
+>    `machine_reason`, settlement **cancelado** (cero movimientos), body con
+>    `charged:false` y `fail_closed:true`. En lote: cualquier tarjeta inválida
+>    aborta el batch completo con 422 — nunca un 200 parcial.
+> 2. **Payer verdadero (F2).** El body devuelve `payer` tomado del
+>    **settlement receipt** (`SettleResponse.payer` / header `X-PAYMENT-RESPONSE`),
+>    nunca `accepted.payTo` (que es la dirección del cobrador). Con el receipt va
+>    `settlement: {transaction, network, amount}` y `charged:true`.
+> 3. **Marcador anti-retry (F2b).** Ledger de intents append-only
+>    (`INTENT_LEDGER`, JSONL): el registro se escribe **antes** del settlement
+>    ("ledger record first, confirm second"). Si el mismo intent (ruta + bytes
+>    exactos del cuerpo) ya corrió, la respuesta trae
+>    `retry: {duplicate_attempt:true, first_seen, previous_state, note}` — el
+>    agente lee el marcador y deja de reintentar pagando. Duplicado tras fallo
+>    previo ⇒ `previous_state:"failed_no_charge"`.
+>
+> Tests: `pytest x402-kit/tests/test_fail_closed.py -v` (9 tests, facilitador
+> mocado — cero red, cero dinero).
 
 ## Qué se vende
 
