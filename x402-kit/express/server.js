@@ -1,5 +1,14 @@
 /**
- * UTA x402 Paywall — servidor Express de referencia (ATC/1.0) v3 — FAIL-CLOSED
+ * UTA x402 Paywall — servidor Express de referencia (ATC/1.0) v4 — FAIL-CLOSED
+ *
+ * FIX 2026-12-04 (2ª ronda de Lev/Selliks):
+ *   L1 (ledger honesty): "settled" SOLO con receipt valido; 200 sin receipt =>
+ *       "settled_unverified" + body.settlement_evidence="missing" + charged=false.
+ *   L2 (first_seen): ledgerRecord sobreescribia prev en cada match => first_seen se
+ *       MOVIA en cada retry. Ahora first_seen = PRIMERA aparicion (append-only =>
+ *       cronologico) + last_seen/occurrences; state = ULTIMO estado.
+ *   Obs: ledgerRecord lee el ledger completo por request pagada (O(n)) — optimizar
+ *        con indice en memoria si crece (no cacheado en v4: semantica multi-proceso).
  *
  * FIX 2026-12-02 (findings de Lev/Selliks):
  *   F1: verificacion fallida => 422 con stage + machine_reason, SIN settlement.
@@ -59,7 +68,16 @@ function ledgerRecord(ih, path) {
         if (!line.trim()) continue;
         try {
           const rec = JSON.parse(line);
-          if (rec.intent_hash === ih) prev = { intent_hash: ih, first_seen: rec.ts, state: rec.state };
+          if (rec.intent_hash === ih) {
+            if (!prev) {
+              // Lev L2: first_seen = primera aparicion (orden cronologico), nunca se mueve
+              prev = { intent_hash: ih, first_seen: rec.ts, last_seen: rec.ts, occurrences: 1, state: rec.state };
+            } else {
+              prev.last_seen = rec.ts;
+              prev.occurrences += 1;
+              prev.state = rec.state;
+            }
+          }
         } catch { /* línea corrupta: se salta */ }
       }
     }
@@ -126,8 +144,12 @@ app.use(async (req, res, next) => {
             body.charged = true;
             body.payer = receipt.payer;            // F2: PAGADOR real del receipt
             body.settlement = { transaction: receipt.transaction, network: receipt.network, amount: receipt.amount };
+            ledgerMark(ih, "settled");             // L1: settled SOLO con receipt verificable
+          } else {
+            body.charged = false;                  // L1: 200 sin receipt => el ledger NO afirma settled
+            body.settlement_evidence = "missing";
+            ledgerMark(ih, "settled_unverified");
           }
-          ledgerMark(ih, "settled");
         } else if (res.statusCode >= 400) {
           body.charged = false;                    // F1: sin cargo en fallo
           body.fail_closed = true;

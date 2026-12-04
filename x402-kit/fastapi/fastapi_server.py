@@ -1,5 +1,17 @@
 """
-UTA x402 Paywall — servidor FastAPI de referencia (ATC/1.0, Python) v3 — FAIL-CLOSED
+UTA x402 Paywall — servidor FastAPI de referencia (ATC/1.0, Python) v4 — FAIL-CLOSED
+FIX 2026-12-04 (2ª ronda de Lev/Selliks, probe sobre commit 6d4e8893):
+  L1 (ledger honesty): ledger_mark(ih, "settled") se ejecutaba en TODO 200, incluso sin
+             receipt liquidable => el ledger afirmaba "settled" sin evidencia de cargo.
+             Ahora "settled" SOLO con receipt valido; 200 sin receipt => "settled_unverified"
+             + body.settlement_evidence="missing" + charged=false (mismo shape que F2).
+  L2 (first_seen): ledger_record sobreescribia prev en cada match => first_seen se MOVIA
+             en cada retry (Lev: 15:17:24.432011 -> 15:17:24.434921). Ahora first_seen es
+             la PRIMERA aparicion (orden append-only = cronologico) y se anade last_seen
+             + occurrences; state/previous_state sigue siendo el ULTIMO estado.
+  Obs (no finding): ledger_record lee el ledger completo por request pagada (O(n)) —
+             documentado aqui y en README; optimizar con indice en memoria si el ledger
+             crece (NO cacheado en v4 para no alterar la semantica multi-proceso).
 FIX 2026-12-02 (findings de Lev/Selliks, review 1-dic sobre Base Sepolia):
   Finding 1: una verificacion fallida SE COBRABA (12 fallos, 12 cargos). Ahora:
              fail-closed estricto — tarjeta invalida -> 422 con stage + machine_reason,
@@ -76,7 +88,9 @@ def intent_hash(path: str, raw_body: bytes) -> str:
 
 
 def ledger_record(ih: str, path: str) -> dict | None:
-    """Escribe el registro PRIMERO (append-only) y devuelve el registro previo si es duplicado."""
+    """Escribe el registro PRIMERO (append-only) y devuelve el registro previo si es duplicado.
+    Lev L2: first_seen = PRIMERA aparicion del intent (el archivo es append-only => orden
+    cronologico); last_seen/state = ULTIMA aparicion. first_seen nunca se mueve entre retries."""
     now = datetime.now(timezone.utc).isoformat()
     prev = None
     try:
@@ -88,7 +102,14 @@ def ledger_record(ih: str, path: str) -> dict | None:
                     except Exception:
                         continue
                     if rec.get("intent_hash") == ih:
-                        prev = {"intent_hash": ih, "first_seen": rec.get("ts"), "state": rec.get("state")}
+                        if prev is None:
+                            prev = {"intent_hash": ih, "first_seen": rec.get("ts"),
+                                    "last_seen": rec.get("ts"), "occurrences": 1,
+                                    "state": rec.get("state")}
+                        else:
+                            prev["last_seen"] = rec.get("ts")
+                            prev["occurrences"] += 1
+                            prev["state"] = rec.get("state")
     except Exception:
         prev = None
     entry = {"intent_hash": ih, "path": path, "ts": now,
@@ -185,7 +206,13 @@ async def intent_registry_and_markers(request: Request, call_next):
                     "network": receipt.get("network"),
                     "amount": receipt.get("amount"),
                 }
-            ledger_mark(ih, "settled")
+                # Lev L1: "settled" SOLO con receipt verificable (evidencia de cargo)
+                ledger_mark(ih, "settled")
+            else:
+                # Lev L1: 200 sin receipt => el ledger NO puede afirmar settled
+                body["charged"] = False
+                body["settlement_evidence"] = "missing"
+                ledger_mark(ih, "settled_unverified")
         elif response.status_code >= 400:
             # Lev F1: fallo => sin cargo, marcado en el body
             body["charged"] = False
@@ -204,7 +231,12 @@ async def intent_registry_and_markers(request: Request, call_next):
             headers = {k: v for k, v in response.headers.items()
                        if k.lower() != "content-length"}
             return JSONResponse(content=body, status_code=response.status_code, headers=headers)
-    ledger_mark(ih, "settled" if response.status_code == 200 else "failed_no_charge")
+    # Lev L1: rama no-JSON — "settled" solo con receipt; 200 sin receipt => unverified
+    receipt = decode_settlement_receipt(response.headers.get("x-payment-response"))
+    if response.status_code == 200:
+        ledger_mark(ih, "settled" if receipt else "settled_unverified")
+    else:
+        ledger_mark(ih, "failed_no_charge")
     return response
 
 
