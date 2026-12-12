@@ -6,8 +6,7 @@
   "author": "AliceLabs LLC <info@alicelabs.site>",
   "license": "(MIT OR Apache-2.0)",
   "workspaces": [
-    "packages/*",
-    "services/*"
+    "packages/*"
   ],
   "scripts": {
     "build": "tsc -b && node scripts/generate-sbom.js",
@@ -26,8 +25,8 @@
     "test:mcp-mw": "node packages/conformance/run-mcp-middleware-integration.js",
     "test:webhooks": "node packages/conformance/run-webhooks-integration.js",
     "test:python": "cd packages/uta-python && python -m pytest tests/ -v",
-    "test": "tsc && node packages/conformance/run.js && node packages/conformance/run-vectors.js && node packages/conformance/run-integration.js && node packages/conformance/run-gateway-integration.js && node packages/conformance/run-multisig-integration.js && node packages/conformance/run-a2a-eat-integration.js && node packages/conformance/run-ocsp-zta-mcp-integration.js && node packages/conformance/run-cli-integration.js && node packages/conformance/run-server-integration.js && node packages/conformance/run-pq-integration.js && node packages/conformance/run-mcp-middleware-integration.js && node packages/conformance/run-webhooks-integration.js",
-    "deploy": "node services/trust-api/deploy.js"
+    "dev": "tsc -b --watch",
+    "test": "tsc && node packages/conformance/run.js && node packages/conformance/run-vectors.js && node packages/conformance/run-integration.js && node packages/conformance/run-gateway-integration.js && node packages/conformance/run-multisig-integration.js && node packages/conformance/run-a2a-eat-integration.js && node packages/conformance/run-ocsp-zta-mcp-integration.js && node packages/conformance/run-cli-integration.js && node packages/conformance/run-server-integration.js && node packages/conformance/run-pq-integration.js && node packages/conformance/run-mcp-middleware-integration.js && node packages/conformance/run-webhooks-integration.js"
   },
   "devDependencies": {
     "@types/node": "^26.6.5",

@@ -1,35 +1,44 @@
 """
-UTA x402 Paywall — servidor FastAPI de referencia (ATC/1.0, Python) v4 — FAIL-CLOSED
+UTA x402 Paywall — servidor FastAPI de referencia (ATC/1.0, Python) v5 — FAIL-CLOSED
+FIX 2026-12-13 (hallazgos de OptiTransfer, conformance report 10-dic sobre 955982a0):
+  O-F1 (medium): el servidor importaba el paquete `agent-trust-card`, que NO existe
+             en PyPI ni en el repo => fallback marcaba TODA tarjeta invalida y toda
+             request pagada moria en 422 ("verifier unavailable"). Ahora:
+             * el verificador ATC/1.0 esta VENDIDO en este directorio
+               (agent_trust_card.py, paridad con agent-trust-card@1.4.1);
+             * el import es DURO: si falta, el servidor falla al ARRANQUE
+               (nunca responde 422 por verificador ausente).
+  O-F2 (medium): el intent ledger registraba TAMBIEN el 402 no pagado como
+             "attempt" => el primer pago real (retry estandar del mismo cuerpo)
+             llegaba marcado duplicate_attempt/"do not re-pay". Ahora el intent
+             SOLO se registra cuando la request TRAE header de pago
+             (PAYMENT-SIGNATURE v2 / X-PAYMENT v1); el 402 no pagado pasa
+             INTACTO (el body lo escribe el SDK, sin markers injectados).
+  O-F3 (low): el receipt se leia de x-payment-response (header v1). El SDK
+             x402>=2.25 envia PAYMENT-RESPONSE (v2). Ahora se lee primero el
+             header v2 y el v1 queda como fallback para clientes v1.
+  O-N1 (nota): server.initialize() ya NO corre en el import (hacia red al
+             facilitator por defecto x402.org). Se ejecuta lazy en el
+             lifespan de FastAPI: el import es libre de red.
 FIX 2026-12-04 (2ª ronda de Lev/Selliks, probe sobre commit 6d4e8893):
-  L1 (ledger honesty): ledger_mark(ih, "settled") se ejecutaba en TODO 200, incluso sin
-             receipt liquidable => el ledger afirmaba "settled" sin evidencia de cargo.
-             Ahora "settled" SOLO con receipt valido; 200 sin receipt => "settled_unverified"
-             + body.settlement_evidence="missing" + charged=false (mismo shape que F2).
-  L2 (first_seen): ledger_record sobreescribia prev en cada match => first_seen se MOVIA
-             en cada retry (Lev: 15:17:24.432011 -> 15:17:24.434921). Ahora first_seen es
-             la PRIMERA aparicion (orden append-only = cronologico) y se anade last_seen
-             + occurrences; state/previous_state sigue siendo el ULTIMO estado.
-  Obs (no finding): ledger_record lee el ledger completo por request pagada (O(n)) —
-             documentado aqui y en README; optimizar con indice en memoria si el ledger
-             crece (NO cacheado en v4 para no alterar la semantica multi-proceso).
-FIX 2026-12-02 (findings de Lev/Selliks, review 1-dic sobre Base Sepolia):
-  Finding 1: una verificacion fallida SE COBRABA (12 fallos, 12 cargos). Ahora:
-             fail-closed estricto — tarjeta invalida -> 422 con stage + machine_reason,
-             cancelacion de settlement (ningun movimiento), body.charged=false.
-  Finding 2: el campo payer era accepted.payTo (NUESTRA direccion, el cobrador).
-             Ahora payer = receipt.payer del settlement real (SettleResponse.payer).
-  Finding 2b: sin marcador anti-retry -> agentes reintentan y pagan doble. Ahora:
-             ledger de intents (registro ANTES del settlement, append-only JSONL);
-             si el mismo intent ya corrio, la respuesta trae retry.duplicate_attempt
-             con first_seen y estado previo (Lev: "write the ledger record first").
+  L1 (ledger honesty): "settled" SOLO con receipt valido; 200 sin receipt =>
+             "settled_unverified" + body.settlement_evidence="missing" + charged=false.
+  L2 (first_seen): first_seen es la PRIMERA aparicion (append-only); last_seen
+             + occurrences; state/previous_state = ULTIMO estado.
+FIX 2026-12-02 (findings de Lev/Selliks):
+  F1: verificacion fallida -> 422 con stage + machine_reason, settlement cancelado.
+  F2: payer = receipt.payer del settlement real, nunca accepted.payTo.
+  F2b: ledger de intents append-only; intent repetido => retry.duplicate_attempt.
 
-pip install "x402[fastapi,httpx,evm]>=2.25" fastapi uvicorn agent-trust-card pytest httpx
+pip install "x402[fastapi,httpx,evm]>=2.25" fastapi uvicorn pynacl
 uvicorn fastapi_server:app --port 4020
 """
 import base64
 import hashlib
 import json
 import os
+import threading
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 from fastapi import FastAPI, Request, Response
@@ -41,12 +50,9 @@ from x402.http import HTTPFacilitatorClient
 from x402.http.middleware.fastapi import payment_middleware  # v2.25+: verify antes del handler, settle despues (200) o cancelacion (>=400)
 from x402.mechanisms.evm.exact import ExactEvmServerScheme
 
-try:
-    from agent_trust_card import verify_agent_trust_card  # paquete oficial UTA
-except Exception:  # pragma: no cover — fallback de desarrollo
-    async def verify_agent_trust_card(card: dict):
-        return {"valid": False, "risk": None,
-                "note": "agent-trust-card not installed", "machine_reason": "verifier unavailable"}
+# O-F1: import DURO del verificador vendido. Sin verificador => el servidor
+# no arranca (antes: fallback 422 "verifier unavailable" en TODAS las pagadas).
+from agent_trust_card import verify_agent_trust_card  # noqa: E402  (vendido, mismo dir)
 
 PAY_TO = os.environ.get("PAY_TO", "0x0000000000000000000000000000000000000000")
 NETWORK = os.environ.get("NETWORK", "base-sepolia")  # base | base-sepolia
@@ -55,11 +61,46 @@ LEDGER = os.environ.get("INTENT_LEDGER", "./intent_ledger.jsonl")
 
 CAIP2 = {"base": "eip155:8453", "base-sepolia": "eip155:84532"}.get(NETWORK, "eip155:84532")
 
+# Headers x402: v2 = PAYMENT-SIGNATURE / PAYMENT-RESPONSE; v1 = X-PAYMENT / X-PAYMENT-RESPONSE
+HDR_SIG_V2 = "payment-signature"
+HDR_SIG_V1 = "x-payment"
+HDR_RECEIPT_V2 = "payment-response"
+HDR_RECEIPT_V1 = "x-payment-response"
+
 # --- Servidor de recursos x402 (verify + settle reales) ---
 facilitator = HTTPFacilitatorClient(config={"url": FACILITATOR})
 server = x402ResourceServer(facilitator)
 server.register("eip155:*", ExactEvmServerScheme())
-server.initialize()
+
+# O-N1: initialize() SOLO en lifespan (no en import). El import NO toca red.
+_init_lock = threading.Lock()
+_initialized = False
+
+
+def ensure_initialized() -> bool:
+    """Sincroniza supported kinds del facilitator UNA vez (lazy). Sin red en import."""
+    global _initialized
+    with _init_lock:
+        if not _initialized:
+            server.initialize()
+            _initialized = True
+        return _initialized
+
+
+def is_initialized() -> bool:
+    return _initialized
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # Arranque: sincronizar con el facilitator (si falla, el primer request pagado
+    # lo reintenta via ensure_initialized; el 402 challenge no depende de esto).
+    try:
+        ensure_initialized()
+    except Exception as e:  # pragma: no cover — el servicio queda degradado, no muerto
+        print(f"[x402-kit] facilitator sync failed at startup: {e}")
+    yield
+
 
 # --- Rutas protegidas: precio por llamada ---
 ROUTES = {
@@ -73,14 +114,21 @@ ROUTES = {
     },
 }
 
-app = FastAPI(title="UTA ATC/1.0 Trust API", version="3.0.0",
+app = FastAPI(title="UTA ATC/1.0 Trust API", version="5.0.0",
               description="Verificacion de confianza para agentes, cobrada por llamada via x402. "
-                          "Fail-closed: fallo de verificacion => 422 + cancelacion de settlement (no charge).")
+                          "Fail-closed: fallo de verificacion => 422 + cancelacion de settlement (no charge).",
+              lifespan=lifespan)
 
 
 # ============================================================================
 # Intent ledger — registro append-only ANTES del settlement (Lev F2b)
+# O-F2: SOLO se registran intents de requests QUE TRAEN header de pago. El
+# 402 no pagado NO entra al ledger y NO se le injectan markers.
 # ============================================================================
+
+def has_payment_header(request_headers) -> bool:
+    return bool(request_headers.get(HDR_SIG_V2) or request_headers.get(HDR_SIG_V1))
+
 
 def intent_hash(path: str, raw_body: bytes) -> str:
     """Intent determinista: ruta + bytes crudos exactos del cuerpo."""
@@ -89,8 +137,7 @@ def intent_hash(path: str, raw_body: bytes) -> str:
 
 def ledger_record(ih: str, path: str) -> dict | None:
     """Escribe el registro PRIMERO (append-only) y devuelve el registro previo si es duplicado.
-    Lev L2: first_seen = PRIMERA aparicion del intent (el archivo es append-only => orden
-    cronologico); last_seen/state = ULTIMA aparicion. first_seen nunca se mueve entre retries."""
+    Lev L2: first_seen = PRIMERA aparicion del intent; last_seen/state = ULTIMA."""
     now = datetime.now(timezone.utc).isoformat()
     prev = None
     try:
@@ -133,7 +180,8 @@ def ledger_mark(ih: str, state: str) -> None:
 
 
 def decode_settlement_receipt(header_value: str | None) -> dict | None:
-    """X-PAYMENT-RESPONSE = SettleResponse serializado; trae el PAGADOR real."""
+    """PAYMENT-RESPONSE (v2) o X-PAYMENT-RESPONSE (v1) = SettleResponse serializado;
+    trae el PAGADOR real (O-F3: el header v2 va primero)."""
     if not header_value:
         return None
     try:
@@ -144,6 +192,12 @@ def decode_settlement_receipt(header_value: str | None) -> dict | None:
             return json.loads(header_value)
         except Exception:
             return None
+
+
+def receipt_from_response(response: Response) -> dict | None:
+    """O-F3: lee el receipt del header v2 PAYMENT-RESPONSE; fallback al v1."""
+    return decode_settlement_receipt(
+        response.headers.get(HDR_RECEIPT_V2) or response.headers.get(HDR_RECEIPT_V1))
 
 
 async def read_response_bytes(response: Response) -> bytes:
@@ -168,13 +222,16 @@ async def x402_paywall(request: Request, call_next):
 
 
 # ============================================================================
-# Middleware 2 (se registra 2o => EXTERIOR, corre PRIMERO y parchea AL FINAL, tras el settle): ledger de intents + marcadores
+# Middleware 2 (se registra 2o => EXTERIOR, corre PRIMERO y parchea AL FINAL, tras el settle):
+# ledger de intents (SOLO con pago, O-F2) + marcadores.
 # ============================================================================
 
 @app.middleware("http")
 async def intent_registry_and_markers(request: Request, call_next):
     paid = request.method == "POST" and request.url.path in ("/v1/trust/verify", "/v1/trust/batch")
-    if not paid:
+    # O-F2: sin header de pago NO hay intent que registrar ni body que parchear:
+    # el 402 challenge pasa EXACTO como lo escribe el SDK (sin charged/stage falsos).
+    if not paid or not has_payment_header(request.headers):
         return await call_next(request)
 
     raw = await request.body()
@@ -196,7 +253,7 @@ async def intent_registry_and_markers(request: Request, call_next):
                 "note": "a prior attempt for this exact intent already ran - do not re-pay",
             }
         if response.status_code == 200:
-            receipt = decode_settlement_receipt(response.headers.get("x-payment-response"))
+            receipt = receipt_from_response(response)  # O-F3: v2 primero, v1 fallback
             if receipt:
                 # Lev F2: payer = PAGADOR real del settlement receipt, nunca payTo (cobrador)
                 body["charged"] = True
@@ -232,7 +289,7 @@ async def intent_registry_and_markers(request: Request, call_next):
                        if k.lower() != "content-length"}
             return JSONResponse(content=body, status_code=response.status_code, headers=headers)
     # Lev L1: rama no-JSON — "settled" solo con receipt; 200 sin receipt => unverified
-    receipt = decode_settlement_receipt(response.headers.get("x-payment-response"))
+    receipt = receipt_from_response(response)
     if response.status_code == 200:
         ledger_mark(ih, "settled" if receipt else "settled_unverified")
     else:
@@ -310,4 +367,3 @@ async def trust_batch(request: Request, body: BatchRequest):
                          + (r.get("machine_reason") or r.get("note") or "card failed checks"))
         results.append({"did": card.get("did"), "verified": True, "risk": r.get("risk")})
     return {"protocol": "ATC/1.0", "count": len(results), "results": results}
-

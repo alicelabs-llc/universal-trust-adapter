@@ -1,0 +1,21 @@
+{
+  "name": "uta-x402-express-server",
+  "version": "5.0.0",
+  "private": true,
+  "type": "module",
+  "description": "UTA x402 Paywall — servidor Express de referencia (ATC/1.0) fail-closed",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@x402/core": "^2.33.0",
+    "@x402/evm": "^2.33.0",
+    "@x402/express": "^2.33.0",
+    "agent-trust-card": "^1.4.1",
+    "express": "^4.21.2"
+  }
+}

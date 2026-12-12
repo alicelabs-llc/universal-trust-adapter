@@ -16,8 +16,8 @@ otro agente **paga por request** y queda listado en x402scan.com al recibir trá
 >    `charged:false` y `fail_closed:true`. En lote: cualquier tarjeta inválida
 >    aborta el batch completo con 422 — nunca un 200 parcial.
 > 2. **Payer verdadero (F2).** El body devuelve `payer` tomado del
->    **settlement receipt** (`SettleResponse.payer` / header `X-PAYMENT-RESPONSE`),
->    nunca `accepted.payTo` (que es la dirección del cobrador). Con el receipt va
+>    **settlement receipt** (`SettleResponse.payer`), nunca `accepted.payTo`
+>    (que es la dirección del cobrador). Con el receipt va
 >    `settlement: {transaction, network, amount}` y `charged:true`.
 > 3. **Marcador anti-retry (F2b).** Ledger de intents append-only
 >    (`INTENT_LEDGER`, JSONL): el registro se escribe **antes** del settlement
@@ -27,7 +27,28 @@ otro agente **paga por request** y queda listado en x402scan.com al recibir trá
 >    agente lee el marcador y deja de reintentar pagando. Duplicado tras fallo
 >    previo ⇒ `previous_state:"failed_no_charge"`.
 >
-> Tests: `pytest x402-kit/tests/test_fail_closed.py -v` (9 tests, facilitador
+> **v5 (hallazgos de OptiTransfer, conformance report 2026-12-10 sobre 955982a0):**
+>
+> 1. **Verificador vendido (O-F1).** El servidor importaba un paquete
+>    `agent-trust-card` que no existe en PyPI ⇒ toda request pagada moría en
+>    422 "verifier unavailable". Ahora el verificador ATC/1.0 está vendido en
+>    `x402-kit/fastapi/agent_trust_card.py` (paridad con `agent-trust-card@1.4.1`:
+>    RFC 8785 JCS + Ed25519 + controles ATC-001..008 + ledger envelopes ATC/3.0
+>    con registry de llaves CA). El import es duro: sin verificador el servidor
+>    falla al arranque, nunca responde 422 silencioso. El Express arranca de
+>    nuevo (imports corregidos a las exportaciones reales de `@x402/express`,
+>    `@x402/evm/exact/server`, `@x402/core/server` y `agent-trust-card`).
+> 2. **El 402 no pagado no es un intent (O-F2).** El ledger solo registra
+>    requests CON header de pago (`PAYMENT-SIGNATURE` v2 / `X-PAYMENT` v1) y el
+>    402 no pagado pasa con el body EXACTO del SDK: el primer pago real ya no
+>    sale marcado `duplicate_attempt` / "do not re-pay".
+> 3. **Receipt v2 (O-F3).** El settlement receipt se lee de `PAYMENT-RESPONSE`
+>    (v2); `X-PAYMENT-RESPONSE` queda como fallback v1. Antes toda liquidación
+>    se habría registrado como `charged:false` / `settled_unverified`.
+> 4. **Import libre de red (O-N1).** `server.initialize()` corre en el lifespan
+>    de FastAPI (no en el import): los tests no tocan red.
+>
+> Tests: `pytest x402-kit/tests/test_fail_closed.py -v` (19 tests, facilitador
 > mocado — cero red, cero dinero).
 
 ## Qué se vende
@@ -50,20 +71,21 @@ de contraparte. UTA es el *Know-Your-Agent* que falta: se integra delante del es
 ## Instalación (FastAPI — recomendado, seguro)
 
 ```bash
-pip install "x402[fastapi,httpx,evm]" fastapi uvicorn
+pip install "x402[fastapi,httpx,evm]" fastapi uvicorn pynacl
 export PAY_TO="0xfD856E89Ac88757C339c67E9717528af0cD1d7Ee"
 export NETWORK="base-sepolia"          # luego: base (mainnet)
 uvicorn fastapi.fastapi_server:app --port 4020
 ```
 
-`agent-trust-card` (Python) es opcional: si no está instalado, el servicio responde
-con `note` en vez de fallar (fallback de desarrollo).
+El verificador ATC/1.0 está vendido (`x402-kit/fastapi/agent_trust_card.py`):
+no requiere ningún paquete PyPI extra y verifica tarjetas emitidas por el CA
+npm oficial (RFC 8785 JCS + Ed25519, paridad verificada issue↔verify).
 
 ## Instalación (Express/Node)
 
 ```bash
-npm install @x402/core @x402/evm @x402/express express
-node express/server.js   # paymentMiddleware oficial @x402/express
+cd x402-kit/express && npm install && npm start
+# deps: @x402/express + @x402/evm + @x402/core + agent-trust-card (package.json incluido)
 ```
 
 ## Deploy one-click

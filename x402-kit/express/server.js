@@ -1,30 +1,41 @@
 /**
- * UTA x402 Paywall — servidor Express de referencia (ATC/1.0) v4 — FAIL-CLOSED
+ * UTA x402 Paywall — servidor Express de referencia (ATC/1.0) v5 — FAIL-CLOSED
+ *
+ * FIX 2026-12-13 (hallazgos de OptiTransfer, report 10-dic sobre 955982a0):
+ *   O-F1 (medium): el servidor NO ARRANCABA — tres imports no existian en los
+ *       paquetes que nombraba su cabecera:
+ *         - agent-trust-card exporta verifyATC (no verifyAgentTrustCard)
+ *         - @x402/evm/exact/server exporta ExactEvmScheme (no x402ExactEvmScheme)
+ *         - x402ResourceServer tiene register(...) (no registerResourceServerScheme)
+ *       y faltaba construir el facilitator client (HTTPFacilitatorClient de
+ *       @x402/core/server) que el constructor de x402ResourceServer espera.
+ *       Verificado contra @x402/express 2.33.0 / @x402/evm / agent-trust-card 1.4.1.
+ *   O-F2 (medium): el intent ledger registra SOLO requests con header de pago
+ *       (PAYMENT-SIGNATURE v2 / X-PAYMENT v1); el 402 no pagado NO entra al
+ *       ledger y su body queda INTACTO => el primer pago real ya no sale
+ *       marcado duplicate_attempt / "do not re-pay".
+ *   O-F3 (low): el receipt se lee de PAYMENT-RESPONSE (v2) primero;
+ *       X-PAYMENT-RESPONSE (v1) queda como fallback para clientes v1.
  *
  * FIX 2026-12-04 (2ª ronda de Lev/Selliks):
  *   L1 (ledger honesty): "settled" SOLO con receipt valido; 200 sin receipt =>
  *       "settled_unverified" + body.settlement_evidence="missing" + charged=false.
- *   L2 (first_seen): ledgerRecord sobreescribia prev en cada match => first_seen se
- *       MOVIA en cada retry. Ahora first_seen = PRIMERA aparicion (append-only =>
- *       cronologico) + last_seen/occurrences; state = ULTIMO estado.
- *   Obs: ledgerRecord lee el ledger completo por request pagada (O(n)) — optimizar
- *        con indice en memoria si crece (no cacheado en v4: semantica multi-proceso).
- *
+ *   L2 (first_seen): first_seen = PRIMERA aparicion (append-only => cronologico)
+ *       + last_seen/occurrences; state = ULTIMO estado.
  * FIX 2026-12-02 (findings de Lev/Selliks):
  *   F1: verificacion fallida => 422 con stage + machine_reason, SIN settlement.
- *   F2: body.payer = PAGADOR real del settlement receipt (X-PAYMENT-RESPONSE),
- *       nunca accepted.payTo (que es el cobrador).
- *   F2b: ledger de intents (registro ANTES del settlement, append-only JSONL);
- *        intent repetido => body.retry.duplicate_attempt=true (el agente no repaga).
+ *   F2: body.payer = PAGADOR real del settlement receipt, nunca accepted.payTo.
+ *   F2b: ledger de intents append-only; intent repetido => duplicate_attempt=true.
  *
- * npm install @x402/core @x402/evm @x402/express express agent-trust-card
+ * npm install && npm start   (package.json incluido en este directorio)
  */
 import express from "express";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { paymentMiddleware, x402ResourceServer } from "@x402/express";
-import { x402ExactEvmScheme } from "@x402/evm/exact/server";
-import { verifyAgentTrustCard } from "agent-trust-card";
+import { ExactEvmScheme } from "@x402/evm/exact/server";
+import { HTTPFacilitatorClient } from "@x402/core/server";
+import { verifyATC } from "agent-trust-card";
 
 const app = express();
 app.use(express.json({ limit: "64kb" }));
@@ -34,26 +45,38 @@ const NETWORK = process.env.NETWORK || "base-sepolia";
 const FACILITATOR = process.env.FACILITATOR || "https://x402.org/facilitator";
 const LEDGER = process.env.INTENT_LEDGER || "./intent_ledger.jsonl";
 
-/** Definición de recursos pagados — precio por llamada en USDC */
+// CAIP-2 igual que el servidor FastAPI (NETWORK env -> id de red x402)
+const CAIP2 = { base: "eip155:8453", "base-sepolia": "eip155:84532" }[NETWORK] || "eip155:84532";
+
+// Headers x402: v2 = PAYMENT-SIGNATURE / PAYMENT-RESPONSE; v1 = X-PAYMENT / X-PAYMENT-RESPONSE
+const HDR_SIG_V2 = "payment-signature";
+const HDR_SIG_V1 = "x-payment";
+const HDR_RECEIPT_V2 = "payment-response";
+const HDR_RECEIPT_V1 = "x-payment-response";
+
+/** Definición de recursos pagados — precio por llamada en USDC (red CAIP-2).
+ *  El config de rutas de paymentMiddleware (@x402/express 2.x) usa `price` (string
+ *  tipo "$0.01"); maxAmountRequired en accepts NO es parseable por parseMoney. */
 const resources = {
   "POST /v1/trust/verify": {
-    accepts: [{ scheme: "exact", payTo: PAY_TO, network: NETWORK, maxAmountRequired: "10000" }], // $0.01 (6 decimales)
+    accepts: [{ scheme: "exact", payTo: PAY_TO, price: "$0.01", network: CAIP2 }], // $0.01 por verificación
     description: "UTA: verificación Ed25519 de Agent Trust Card + score de riesgo (ATC/1.0)",
     mimeType: "application/json",
   },
   "POST /v1/trust/batch": {
-    accepts: [{ scheme: "exact", payTo: PAY_TO, network: NETWORK, maxAmountRequired: "80000" }], // $0.08
+    accepts: [{ scheme: "exact", payTo: PAY_TO, price: "$0.08", network: CAIP2 }], // $0.08 por lote
     description: "UTA: verificación por lote (hasta 10 tarjetas) para marketplaces con escrow",
     mimeType: "application/json",
   },
 };
 
-const scheme = new x402ExactEvmScheme();
-const resourceServer = new x402ResourceServer({ facilitatorUrl: FACILITATOR })
-  .registerResourceServerScheme(scheme);
+// O-F1: construcción correcta del resource server (facilitator client + register)
+const resourceServer = new x402ResourceServer(new HTTPFacilitatorClient({ url: FACILITATOR }))
+  .register(CAIP2, new ExactEvmScheme());
 
 // ============================================================================
 // Intent ledger (F2b) — registro append-only ANTES del settlement
+// O-F2: SOLO con header de pago; el 402 no pagado no genera intent.
 // ============================================================================
 
 const intentHash = (path, rawBody) =>
@@ -106,6 +129,11 @@ function decodeReceipt(headerValue) {
   }
 }
 
+function receiptFromRes(res) {
+  // O-F3: header v2 primero, fallback v1
+  return decodeReceipt(res.getHeader(HDR_RECEIPT_V2) || res.getHeader(HDR_RECEIPT_V1));
+}
+
 function fail422(res, stage, machineReason) {
   return res.status(422).json({
     protocol: "ATC/1.0", error: "verification_failed", stage,
@@ -116,12 +144,15 @@ function fail422(res, stage, machineReason) {
 // ============================================================================
 // Middleware de marcadores — registrado ANTES de paymentMiddleware => corre
 // DESPUES del pago: el receipt ya existe cuando parcheamos el body.
+// O-F2: sin header de pago (x-payment v2 / x-payment v1) NO hay intent ni parcheo:
+// el 402 challenge pasa EXACTO como lo emite el SDK.
 // paymentMiddleware (SDK >=2.25) no liquida en respuestas >=400 (fail-closed).
 // ============================================================================
-app.use(async (req, res, next) => {
+app.use((req, res, next) => {
   const paid = req.method === "POST" &&
     (req.path === "/v1/trust/verify" || req.path === "/v1/trust/batch");
-  if (!paid) return next();
+  const withPayment = !!(req.headers[HDR_SIG_V2] || req.headers[HDR_SIG_V1]);
+  if (!paid || !withPayment) return next();
 
   const ih = intentHash(req.path, JSON.stringify(req.body ?? {}));
   const prev = ledgerRecord(ih, req.path);
@@ -139,19 +170,19 @@ app.use(async (req, res, next) => {
           };
         }
         if (res.statusCode === 200) {
-          const receipt = decodeReceipt(res.getHeader("x-payment-response"));
+          const receipt = receiptFromRes(res);   // O-F3: v2 primero, v1 fallback
           if (receipt) {
             body.charged = true;
-            body.payer = receipt.payer;            // F2: PAGADOR real del receipt
+            body.payer = receipt.payer;          // F2: PAGADOR real del receipt
             body.settlement = { transaction: receipt.transaction, network: receipt.network, amount: receipt.amount };
-            ledgerMark(ih, "settled");             // L1: settled SOLO con receipt verificable
+            ledgerMark(ih, "settled");           // L1: settled SOLO con receipt verificable
           } else {
-            body.charged = false;                  // L1: 200 sin receipt => el ledger NO afirma settled
+            body.charged = false;                // L1: 200 sin receipt => el ledger NO afirma settled
             body.settlement_evidence = "missing";
             ledgerMark(ih, "settled_unverified");
           }
         } else if (res.statusCode >= 400) {
-          body.charged = false;                    // F1: sin cargo en fallo
+          body.charged = false;                  // F1: sin cargo en fallo
           body.fail_closed = true;
           if (!body.stage) body.stage = "card_verification";
           ledgerMark(ih, "failed_no_charge");
@@ -184,7 +215,7 @@ app.post("/v1/trust/verify", async (req, res) => {
                                   machine_reason: "card field required", charged: false, fail_closed: true });
   }
   try {
-    const result = await verifyAgentTrustCard(card);
+    const result = await verifyATC(card);
     if (!result.valid) {
       return fail422(res, "card_verification",
         result.machine_reason || result.note || "card failed Ed25519/expiry/revocation checks");
@@ -206,7 +237,7 @@ app.post("/v1/trust/batch", async (req, res) => {
   for (const card of cards) {
     let r;
     try {
-      r = await verifyAgentTrustCard(card);
+      r = await verifyATC(card);
     } catch (e) {
       return fail422(res, "card_verification", `batch aborted at did=${card?.did}: ${String(e.message || e)}`);
     }
@@ -220,4 +251,4 @@ app.post("/v1/trust/batch", async (req, res) => {
 });
 
 const port = process.env.PORT || 4020;
-app.listen(port, () => console.log(`UTA x402 paywall on :${port} (${NETWORK}) — fail-closed`));
+app.listen(port, () => console.log(`UTA x402 paywall on :${port} (${NETWORK}/${CAIP2}) — fail-closed`));
