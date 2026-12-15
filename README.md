@@ -1,5 +1,13 @@
 # Universal Trust Adapter (UTA)
 
+## Try UTA with a real verification exercise
+
+**Can a valid signature cite the wrong source?** Yes. In the [NOSAI attribution exercise](https://github.com/orgs/NOSAI-Federation/discussions/14#discussioncomment-20407747), we signed two statements about a synthetic source with UTA. Both signatures were valid; only the newer revision actually contained the claimed function.
+
+[Download the fixture ZIP](https://github.com/user-attachments/files/36355826/AliceLabs_UTA_NOSAI_Auditoria_v2.zip), unpack it and run `python3 review.py` with Python 3 and OpenSSL 3. No account, API key, or payment is needed. The ZIP also includes two additional verifiers and an audit script. Our three local implementations agreed on six cases each; independent validation by Default Settlement is still pending. The example tests evidence-to-claim matching, not proof that anyone reused code.
+
+If you maintain a separate verifier, the next useful contribution is to run the fixtures with it and share any difference in verdicts in the linked discussion. Star the repo if you want to keep the reference handy.
+
 [![XERJ Corpus Hub: contributor](https://hub.xerj.org/contributors/eddyflores100-lang/badge.svg)](https://hub.xerj.org/contributors/eddyflores100-lang)
 
 > **Repo ecosystem (one owner per concern, split 2026-09-26):** this repo owns the
