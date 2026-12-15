@@ -1,12 +1,18 @@
 # Universal Trust Adapter (UTA)
 
-## Try UTA with a real verification exercise
+## Try UTA: a valid signature can still cite the wrong source
 
-**Can a valid signature cite the wrong source?** Yes. In the [NOSAI attribution exercise](https://github.com/orgs/NOSAI-Federation/discussions/14#discussioncomment-20407747), we signed two statements about a synthetic source with UTA. Both signatures were valid; only the newer revision actually contained the claimed function.
+In our [NOSAI attribution exercise](https://github.com/orgs/NOSAI-Federation/discussions/14#discussioncomment-20407747), two signed statements made the same claim about synthetic code. Both signatures verified, but only the correct revision contained the claimed function.
 
-[Download the fixture ZIP](https://github.com/user-attachments/files/36355826/AliceLabs_UTA_NOSAI_Auditoria_v2.zip), unpack it and run `python3 review.py` with Python 3 and OpenSSL 3. No account, API key, or payment is needed. The ZIP also includes two additional verifiers and an audit script. Our three local implementations agreed on six cases each; independent validation by Default Settlement is still pending. The example tests evidence-to-claim matching, not proof that anyone reused code.
+1. [Download the test package](https://github.com/user-attachments/files/36355826/AliceLabs_UTA_NOSAI_Auditoria_v2.zip) and unzip it.
+2. With Python 3 and OpenSSL 3, run `python3 review.py` from the extracted folder. No account, API key, or payment is needed.
+3. Compare the correct and wrong revisions. Try the four additional controls, or run the cases with your own verifier.
 
-If you maintain a separate verifier, the next useful contribution is to run the fixtures with it and share any difference in verdicts in the linked discussion. Star the repo if you want to keep the reference handy.
+### Published interoperability results
+
+[APS](https://gist.github.com/aeoess/8ee60d80b47949da6e7fe81dd4c1bc02) and [Default Settlement](https://gist.github.com/nutstrut/4dcff65fcb9dc864a610e15d47c29ba8) separately evaluated six synthetic cases. Their conclusions agreed on whether the evidence supported the claim. In the wrong-revision case, both verified the signature and artifact digest, yet found that the cited source contradicted the claim.
+
+Three negative controls used different inputs across the two evaluations. These results apply to the exercise, not general UTA conformance, authorship, or proof of actual code reuse. Everyone is welcome to [share their results or differences in NOSAI #14](https://github.com/orgs/NOSAI-Federation/discussions/14).
 
 [![XERJ Corpus Hub: contributor](https://hub.xerj.org/contributors/eddyflores100-lang/badge.svg)](https://hub.xerj.org/contributors/eddyflores100-lang)
 
