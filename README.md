@@ -14,6 +14,11 @@ In our [NOSAI attribution exercise](https://github.com/orgs/NOSAI-Federation/dis
 
 Three negative controls used different inputs across the two evaluations. These results apply to the exercise, not general UTA conformance, authorship, or proof of actual code reuse. Everyone is welcome to [share their results or differences in NOSAI #14](https://github.com/orgs/NOSAI-Federation/discussions/14).
 
+### More reproducible checks
+
+- **ATC v3.0:** the [test-vector manifest](./uta-monorepo/vectors/MANIFEST.json) lists 36 cases: 8 positive, 17 negative, 5 mutations and 6 cross-language checks.
+- **Conformance and transparency:** see the [published conformance suite](https://www.marketnow.site/uta/conformance/) and the [Sigstore Rekor verification instructions](https://www.marketnow.site/uta/conformance/anchors/). These checks cover different questions than the NOSAI attribution exercise.
+
 [![XERJ Corpus Hub: contributor](https://hub.xerj.org/contributors/eddyflores100-lang/badge.svg)](https://hub.xerj.org/contributors/eddyflores100-lang)
 
 > **Repo ecosystem (one owner per concern, split 2026-09-26):** this repo owns the
